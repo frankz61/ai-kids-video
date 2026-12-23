@@ -8,7 +8,10 @@
 |---|---|---|
 | [scripts/autodl_pro_client.py](./scripts/autodl_pro_client.py) | 本机 | 调 AutoDL 开发者 API（`https://api.autodl.com`）：余额、库存、实例、开关机、释放、存镜像。只用 Python 标准库 |
 | [scripts/setup_autodl_h3.sh](./scripts/setup_autodl_h3.sh) | 实例里 | 装 ComfyUI、从魔搭下载模型到共享存储、启动服务、后台同步。可重复运行 |
+| [scripts/idle_watchdog.sh](./scripts/idle_watchdog.sh) | 实例里 | 空闲自动关机：装到 `/root/autodl-fs/idle_watchdog.sh`，开机命令启动。队列空 `IDLE_MIN`（30）分钟或开机满 `MAX_HOURS`（4）小时就 `/usr/bin/shutdown`，日志 `/root/autodl-tmp/idle_watchdog.log` |
 | `/root/autodl-fs/comfyui_models/link_models.sh` | 实例里 | 部署脚本生成，放在共享存储里。把共享存储的模型软链到 ComfyUI，参数是 ComfyUI 目录（默认 `/root/autodl-tmp/ComfyUI`） |
+
+`/root/autodl-fs/start_comfyui.sh` 也由部署脚本生成：软链模型、启动看门狗、启动 ComfyUI，开机命令只写它。
 
 部署脚本的环境变量：
 
@@ -17,6 +20,9 @@
 | `WITH_H3_IMAGE` | `1` | MiniMax-H3-Image 生图 |
 | `WITH_QWEN_T2I` | `0` | Qwen-Image 2512 生图 |
 | `WITH_UPSCALE` | `1` | RelayVSR x2 + RealESRGAN 超分 |
+| `WITH_CUSTOM_NODES` | `0` | ComfyUI-GGUF、VideoHelperSuite、KJNodes，自己搭工作流时才需要 |
+| `COMFY_REF` | `v0.45.0` | ComfyUI 版本 |
+| `TORCH_VERSION` | `2.15.0` | PyTorch 版本（CUDA 13.2 构建） |
 | `DIRECT_SHARED` | `0` | `1` 表示模型一律直接下到共享存储（本地盘不足 80GB 时自动如此） |
 
 AutoDL 版只装量化档（INT8 UNet + `nvfp4_awq` 文本编码器 + 8 步 Turbo LoRA），没有 Colab 版的 `bf16` 选项。
@@ -27,7 +33,7 @@ AutoDL 版只装量化档（INT8 UNet + `nvfp4_awq` 文本编码器 + 8 步 Turb
 /root/autodl-tmp/                  数据盘（释放实例后清空）
   ComfyUI/
     .deps_installed                Python 依赖已装的标记
-    custom_nodes/                  ComfyUI-GGUF、ComfyUI-VideoHelperSuite、ComfyUI-KJNodes
+    custom_nodes/                  WITH_CUSTOM_NODES=1 时有 3 个节点
     models/<子目录>/<文件>         大多是指向共享存储的软链
     output/                        生成结果
   comfyui.log                      ComfyUI 日志
@@ -41,7 +47,7 @@ AutoDL 版只装量化档（INT8 UNet + `nvfp4_awq` 文本编码器 + 8 步 Turb
 ## 模型文件
 
 来源：魔搭 `Comfy-Org/MiniMax-H3`、`Comfy-Org/MiniMax-H3-Image`、`Comfy-Org/RelayVSR`、`Comfy-Org/Qwen-Image_ComfyUI`、
-`lightx2v/Qwen-Image-Lightning`；RealESRGAN 来自其 GitHub Release（走学术加速）。
+`lightx2v/Qwen-Image-Lightning`；RealESRGAN 来自其 GitHub Release（实例上连不通时跳过）。
 
 | 用途 | 文件 | 目录 | 开关 |
 |---|---|---|---|
@@ -59,7 +65,7 @@ AutoDL 版只装量化档（INT8 UNet + `nvfp4_awq` 文本编码器 + 8 步 Turb
 
 ## 手动检查
 
-SSH 登录用 `create` / `list` 打印的命令和 root 密码。常用检查：
+SSH 登录命令见 `create` / `list`；密码用 `list --show-password`。常用检查：
 
 ```bash
 nvidia-smi                                         # GPU 和显存占用
@@ -74,9 +80,7 @@ pgrep -af main.py                                  # 服务进程
 
 ```bash
 pkill -f "python.*main.py"
-bash /root/autodl-fs/comfyui_models/link_models.sh
-cd /root/autodl-tmp/ComfyUI && nohup /root/miniconda3/bin/python main.py --listen 0.0.0.0 --port 8188 \
-  --enable-cors-header --disable-dynamic-vram > /root/autodl-tmp/comfyui.log 2>&1 < /dev/null &
+bash /root/autodl-fs/start_comfyui.sh
 ```
 
 ## 换一个地区

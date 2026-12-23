@@ -701,4 +701,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        sys.exit(f"ERROR: cannot reach the ComfyUI service: {e}\n"
+                 "Check that the SSH tunnel is still running and that ComfyUI has started on the server.")
+    except (RuntimeError, FileNotFoundError) as e:
+        sys.exit(f"ERROR: {e}")

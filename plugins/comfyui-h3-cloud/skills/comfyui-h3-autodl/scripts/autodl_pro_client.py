@@ -5,6 +5,7 @@ Supports balance check, regional GPU stock query, instance listing/creation/snap
 power_on/power_off/release, and private image saving.
 """
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -18,7 +19,7 @@ DEFAULT_TOKEN_PATH = Path.home() / ".config" / "autodl" / "token"
 
 DEFAULT_REGIONS = ["beijingDC2", "westDC3", "westDC2", "chongqingDC1", "neimengDC3"]
 # Ordered roughly from lowest cost (>=32GB VRAM) upward
-DEFAULT_SPECS = ["v-32g-p", "v-48g-350w", "v-48g", "5090d-p", "5090-p", "pro6000-p", "4090D"]
+DEFAULT_SPECS = ["v-32g-p", "v-48g-350w", "v-48g", "5090d-p", "5090-p", "pro6000-p"]
 
 
 def load_token(cli_token: str | None = None) -> str:
@@ -30,7 +31,7 @@ def load_token(cli_token: str | None = None) -> str:
     if DEFAULT_TOKEN_PATH.is_file():
         return DEFAULT_TOKEN_PATH.read_text(encoding="utf-8").strip()
     raise RuntimeError(
-        f"AutoDL developer token not found. Pass --token, set AUTODL_TOKEN, or save to {DEFAULT_TOKEN_PATH}"
+        f"AutoDL developer token not found. Run the `login` command, or set AUTODL_TOKEN (saved file: {DEFAULT_TOKEN_PATH})"
     )
 
 
@@ -50,8 +51,37 @@ def api_call(token: str, path: str, method: str = "POST", body: dict | None = No
         raise RuntimeError(f"HTTP {e.code} on {method} {path}: {raw}") from None
 
 
+def read_call(token: str, path: str, method: str = "POST", body: dict | None = None) -> dict:
+    """api_call for read-only endpoints: retries network hiccups, and fails when the API reports an error (e.g. a bad token)."""
+    for attempt in range(4):
+        try:
+            return must(api_call(token, path, method, body))
+        except OSError:  # URLError, SSL EOF, timeout. Never do this for create / power_on: they could run twice
+            if attempt == 3:
+                raise
+            time.sleep(1 + attempt)
+    raise AssertionError("unreachable")
+
+
+def must(res: dict) -> dict:
+    if res.get("code") != "Success":
+        raise RuntimeError(f"AutoDL API error: code={res.get('code')} msg={res.get('msg')}")
+    return res
+
+
+def cmd_login(args):
+    token = getpass.getpass("Paste your AutoDL developer token (input is hidden), then press Enter: ").strip()
+    if not token:
+        raise RuntimeError("Empty token, nothing saved.")
+    read_call(token, "/api/v1/dev/wallet/balance", "POST", {})
+    DEFAULT_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DEFAULT_TOKEN_PATH.write_text(token, encoding="utf-8")
+    DEFAULT_TOKEN_PATH.chmod(0o600)
+    print(f"Token works. Saved to {DEFAULT_TOKEN_PATH}")
+
+
 def cmd_balance(token: str, args):
-    res = api_call(token, "/api/v1/dev/wallet/balance", "POST", {})
+    res = read_call(token, "/api/v1/dev/wallet/balance", "POST", {})
     data = res.get("data") or {}
     assets = data.get("assets", 0)
     blocked = data.get("blocked_asset", 0)
@@ -62,7 +92,11 @@ def cmd_balance(token: str, args):
 def cmd_stock(token: str, args):
     regions = [r.strip() for r in args.regions.split(",") if r.strip()]
     for r in regions:
-        res = api_call(token, "/api/v1/dev/machine/region/gpu_stock", "POST", {"region_sign": r})
+        try:
+            res = read_call(token, "/api/v1/dev/machine/region/gpu_stock", "POST", {"region_sign": r})
+        except RuntimeError as e:  # e.g. a region this account cannot use: say so and go on with the others
+            print(f"{r:14s}: not available ({e})")
+            continue
         items = res.get("data") or []
         avail = {}
         for item in items:
@@ -71,20 +105,22 @@ def cmd_stock(token: str, args):
                 if idle > 0 or args.all:
                     avail[gpu] = f"{idle}/{info.get('total_gpu_num', 0)}"
         print(f"{r:14s}: {avail}")
+    print("Note: this API counts the elastic-deployment pool, which is larger than the Pro pool. "
+          "Real Pro stock is on the console page https://www.autodl.com/create/pro")
 
 
 def get_snapshot(token: str, instance_uuid: str) -> dict:
-    res = api_call(token, f"/api/v1/dev/instance/pro/snapshot?instance_uuid={instance_uuid}", "GET")
+    res = read_call(token, f"/api/v1/dev/instance/pro/snapshot?instance_uuid={instance_uuid}", "GET")
     return res.get("data") or {}
 
 
 def get_status(token: str, instance_uuid: str) -> str:
-    res = api_call(token, f"/api/v1/dev/instance/pro/status?instance_uuid={instance_uuid}", "GET")
+    res = read_call(token, f"/api/v1/dev/instance/pro/status?instance_uuid={instance_uuid}", "GET")
     return str(res.get("data") or "")
 
 
 def cmd_list(token: str, args):
-    res = api_call(token, "/api/v1/dev/instance/pro/list", "POST", {"page_index": 1, "page_size": 50})
+    res = read_call(token, "/api/v1/dev/instance/pro/list", "POST", {"page_index": 1, "page_size": 50})
     items = (res.get("data") or {}).get("list") or []
     if not items:
         print("No Pro instances found.")
@@ -103,7 +139,7 @@ def cmd_list(token: str, args):
         price_str = f"¥{price / 1000.0:.2f}/hr" if isinstance(price, (int, float)) else "N/A"
         gpu_alias = snap.get("snapshot_gpu_alias_name", "")
         ssh_cmd = snap.get("ssh_command", "")
-        pwd = snap.get("root_password", "")
+        pwd = snap.get("root_password", "") if args.show_password else "***"
         print(
             f"{uid} | name={it.get('name')} | {region} | spec={spec} ({gpu_alias}) | "
             f"{price_str} | status={status} | ssh={ssh_cmd} | pwd={pwd}"
@@ -155,8 +191,12 @@ def cmd_create(token: str, args):
             snap = get_snapshot(token, instance_uuid)
             raise RuntimeError(f"Instance entered terminal state '{st}': {snap}")
         time.sleep(2)
+    else:
+        raise RuntimeError(
+            f"{instance_uuid} was created but SSH is not ready after 3 minutes. It may already be billing: "
+            f"check it with `list`, stop it with `power-off --uuid {instance_uuid}`."
+        )
 
-    snap = snap or get_snapshot(token, instance_uuid)
     price = snap.get("payg_price")
     orig_price = snap.get("origin_pay_price")
     print("\n=== PRO INSTANCE READY ===")
@@ -167,12 +207,21 @@ def cmd_create(token: str, args):
         print(f"Hourly Price  : ¥{price / 1000.0:.2f}/hr (original: ¥{(orig_price or 0) / 1000.0:.2f}/hr)")
     print(f"SSH Command   : {snap.get('ssh_command')}")
     print(f"SSH Host/Port : {snap.get('proxy_host')}:{snap.get('ssh_port')}")
-    print(f"Root Password : {snap.get('root_password')}")
+    print(f"Root Password : {snap.get('root_password') if args.show_password else '*** (add --show-password to print it)'}")
+    print("GPU billing has started. Stop it with: power-off --uuid " + instance_uuid)
 
 
 def cmd_power_off(token: str, args):
     res = api_call(token, "/api/v1/dev/instance/pro/power_off", "POST", {"instance_uuid": args.uuid})
-    print(json.dumps(res, ensure_ascii=False))
+    print(json.dumps(must(res), ensure_ascii=False))
+    st = ""
+    for _ in range(30):
+        st = get_status(token, args.uuid)
+        if st == "shutdown":
+            print("status=shutdown, GPU billing has stopped.")
+            return
+        time.sleep(2)
+    raise RuntimeError(f"Still status={st} after 60s. Run `list` again, or check the console: it may still be billing.")
 
 
 def cmd_power_on(token: str, args):
@@ -180,7 +229,7 @@ def cmd_power_on(token: str, args):
     if args.start_command:
         body["start_command"] = args.start_command
     res = api_call(token, "/api/v1/dev/instance/pro/power_on", "POST", body)
-    print(json.dumps(res, ensure_ascii=False))
+    print(json.dumps(must(res), ensure_ascii=False))
 
 
 def cmd_release(token: str, args):
@@ -192,8 +241,10 @@ def cmd_release(token: str, args):
             if get_status(token, args.uuid) == "shutdown":
                 break
             time.sleep(2)
+        else:
+            raise RuntimeError("Instance did not shut down within 60s, so it was not released.")
     res = api_call(token, "/api/v1/dev/instance/pro/release", "POST", {"instance_uuid": args.uuid})
-    print(json.dumps(res, ensure_ascii=False))
+    print(json.dumps(must(res), ensure_ascii=False))
 
 
 def cmd_save_image(token: str, args):
@@ -203,7 +254,16 @@ def cmd_save_image(token: str, args):
         "POST",
         {"instance_uuid": args.uuid, "image_name": args.image_name},
     )
-    print(json.dumps(res, ensure_ascii=False))
+    print(json.dumps(must(res), ensure_ascii=False))
+
+
+def cmd_images(token: str, args):
+    res = read_call(token, "/api/v1/dev/instance/pro/image/private/list", "POST", {"page_index": 1, "page_size": 50})
+    items = (res.get("data") or {}).get("list") or []
+    if not items:
+        print("No private images found.")
+    for it in items:
+        print(f"{it.get('image_uuid')} | name={it.get('name')} | status={it.get('status')}")
 
 
 def main():
@@ -211,22 +271,26 @@ def main():
     parser.add_argument("--token", default=None, help="AutoDL Developer Token (or set AUTODL_TOKEN / ~/.config/autodl/token)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("login", help="Save your developer token (typed hidden) after checking that it works")
     sub.add_parser("balance", help="Query wallet balance")
 
-    p_stock = sub.add_parser("stock", help="Query regional GPU availability")
+    p_stock = sub.add_parser("stock", help="GPU availability of the elastic-deployment pool (only a hint for Pro)")
     p_stock.add_argument("--regions", default="beijingDC2,westDC3,westDC2,neimengDC3,chongqingDC1")
     p_stock.add_argument("--all", action="store_true", help="Include GPUs with 0 idle count")
 
-    sub.add_parser("list", help="List all Pro instances and SSH/pricing snapshots")
+    p_list = sub.add_parser("list", help="List all Pro instances and SSH/pricing snapshots")
+    p_list.add_argument("--show-password", action="store_true", help="Print root passwords instead of ***")
+    sub.add_parser("images", help="List your private images and whether they finished saving")
 
     p_create = sub.add_parser("create", help="Create cheapest >=32GB GPU Pro instance")
     p_create.add_argument("--regions", default="beijingDC2,auto")
-    p_create.add_argument("--specs", default="v-32g-p,v-48g-350w,v-48g,5090d-p,5090-p,pro6000-p,4090D")
+    p_create.add_argument("--specs", default="v-32g-p,v-48g-350w,v-48g,5090d-p,5090-p,pro6000-p")
     p_create.add_argument("--image-uuid", default="base-image-l2t43iu6uk")
-    p_create.add_argument("--cuda-from", type=int, default=113)
+    p_create.add_argument("--cuda-from", type=int, default=130, help="Minimum CUDA version of the host driver, 130 = 13.0 (needed by PyTorch 2.15)")
     p_create.add_argument("--expand-disk", type=int, default=0)
     p_create.add_argument("--name", default="minimax-h3-pro")
     p_create.add_argument("--start-command", default="")
+    p_create.add_argument("--show-password", action="store_true", help="Print the root password instead of ***")
     p_create.add_argument("--region-first", action="store_true", default=False)
     p_create.add_argument("--spec-first", dest="region_first", action="store_false")
 
@@ -245,6 +309,8 @@ def main():
     p_save.add_argument("--image-name", required=True)
 
     args = parser.parse_args()
+    if args.cmd == "login":
+        return cmd_login(args)
     token = load_token(args.token)
     if args.cmd == "balance":
         cmd_balance(token, args)
@@ -262,7 +328,14 @@ def main():
         cmd_release(token, args)
     elif args.cmd == "save-image":
         cmd_save_image(token, args)
+    elif args.cmd == "images":
+        cmd_images(token, args)
 
 
 if __name__ == "__main__":
-    main()
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")  # a redirected Windows console (GBK) cannot encode the yen sign
+    try:
+        main()
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"ERROR: {e}")
